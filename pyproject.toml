@@ -3,14 +3,17 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "saarathi"
-version = "0.0.1"
+name = "saarthi"
+dynamic = ["version"]
 description = "A personal AI assistant and the agent harness under it, built by hand."
 requires-python = ">=3.11"
 dependencies = [
-    "openai",          # replaced by our own HTTP client by day 5 (ADR-015)
-    "python-dotenv",   # replaced by our own .env reader by day 5 (ADR-015)
+    "openai",          # to be replaced by our own HTTP client (ADR-015)
+    "python-dotenv",   # to be replaced by our own .env reader (ADR-015)
 ]
 
 [project.scripts]
-saarathi = "saarathi.__main__:main"
+saarthi = "saarthi.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "saarthi.core.__version__"}

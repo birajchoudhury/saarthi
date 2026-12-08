@@ -1,0 +1,85 @@
+"""Trace assertions: each guarantee, checked against the spans of a finished run (ADR-017).
+
+They read only the trace, in OpenTelemetry's standard names, never the loop's code. So they
+catch a broken guarantee whatever broke it, and the standard ones also run on traces from
+other agents and frameworks (for the scorecard, ADR-016).
+
+    python -m saarthi.core.assertions traces/            # check every trace
+    python -m saarthi.core.assertions traces/<id>.jsonl
+"""
+
+import sys
+from pathlib import Path
+
+from saarthi.core.otlp import load_trace
+from saarthi.core.outcome import KINDS
+
+OP = "gen_ai.operation.name"
+
+
+def _op(spans, name):
+    return [s for s in spans if s["attrs"].get(OP) == name]
+
+
+def exactly_one_outcome(spans):
+    """Guaranteed exit: every run ends with exactly one known outcome. (Saarthi's own guarantee.)"""
+    roots = [s for s in _op(spans, "invoke_agent") if s["parent_id"] is None]
+    if len(roots) != 1:
+        return [f"expected exactly one root invoke_agent span, found {len(roots)}"]
+    kind = roots[0]["attrs"].get("saarthi.outcome.kind")
+    if kind not in KINDS:
+        return [f"the run ended without a known outcome (saarthi.outcome.kind={kind!r})"]
+    return []
+
+
+def _requesting_chat(tool, chats):
+    """The chat span whose reply asked for this tool: our span link if present; otherwise
+    (traces from other agents) the latest chat span in the same trace that ended before it."""
+    by_id = {c["span_id"]: c for c in chats}
+    for link in tool["links"]:
+        if link["span_id"] in by_id:
+            return by_id[link["span_id"]]
+    earlier = [c for c in chats if c["trace_id"] == tool["trace_id"] and c["end_ns"] <= tool["start_ns"]]
+    return max(earlier, key=lambda c: c["end_ns"], default=None)
+
+
+def no_tool_from_truncated_reply(spans):
+    """Never run a cut-off tool call: no execute_tool span requested by a chat reply that
+    stopped on the token limit. (A standard check: it uses only standard names.)"""
+    chats = _op(spans, "chat")
+    problems = []
+    for tool in _op(spans, "execute_tool"):
+        name = tool["attrs"].get("gen_ai.tool.name")
+        chat = _requesting_chat(tool, chats)
+        if chat is None:
+            problems.append(f"tool {name!r} ran with no chat span that requested it")
+        elif "length" in (chat["attrs"].get("gen_ai.response.finish_reasons") or []):
+            problems.append(f"tool {name!r} ran from a reply cut off by the token limit")
+    return problems
+
+
+ASSERTIONS = (exactly_one_outcome, no_tool_from_truncated_reply)
+
+
+def check_trace(spans):
+    """All violations in one trace; an empty list means every guarantee held."""
+    return [problem for assertion in ASSERTIONS for problem in assertion(spans)]
+
+
+def main(paths):
+    files = []
+    for p in map(Path, paths or ["traces"]):
+        files += sorted(p.glob("*.jsonl")) if p.is_dir() else [p]
+    failed = 0
+    for f in files:
+        problems = check_trace(load_trace(f))
+        failed += bool(problems)
+        print(("FAIL " if problems else "PASS ") + f.name)
+        for problem in problems:
+            print("   ", problem)
+    print(f"{len(files) - failed}/{len(files)} traces passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
