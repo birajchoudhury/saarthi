@@ -165,11 +165,14 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer, max_turns
             tool_span.set_content(**{"gen_ai.tool.call.arguments": _preview(raw)})
             args, problem = parse_arguments(raw)
             error_type = "invalid_arguments" if problem else None
+            if problem is None and name not in tools:
+                # Checked up front, never inferred from an exception type: a tool's own
+                # KeyError (e.g. ZoneInfoNotFoundError) must not look like "no such tool".
+                problem = f"unknown tool {name!r}; available: {', '.join(sorted(tools))}"
+                error_type = "unknown_tool"
             if problem is None:
                 try:
                     result = str(execute(tools, name, args))
-                except LookupError as e:
-                    problem, error_type = str(e), "unknown_tool"
                 except Exception as e:  # a tool failure is feedback for the model, not a crash
                     problem, error_type = f"{type(e).__name__}: {e}", type(e).__name__
             if problem:

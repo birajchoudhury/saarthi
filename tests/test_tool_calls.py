@@ -2,7 +2,7 @@
 
 import unittest
 
-from saarthi.core.loop import parse_arguments
+from saarthi.core.loop import parse_arguments, run
 from tests.fake_client import FakeClient, reply, tool_call
 from tests.support import AgentRunTestCase
 
@@ -29,6 +29,19 @@ class TestToolCallErrors(AgentRunTestCase):
         self.assertIn("TypeError", b["content"])
         errors = sorted(s["attrs"]["error.type"] for s in self.op("execute_tool"))
         self.assertEqual(errors, ["TypeError", "unknown_tool"])
+
+
+    def test_a_tools_own_lookup_error_is_not_reported_as_an_unknown_tool(self):
+        def get_time(city_timezone):
+            raise KeyError(f"No time zone found with key {city_timezone}")  # what zoneinfo raises
+
+        client = FakeClient(reply(tool_calls=[tool_call("get_time", '{"city_timezone": "Mars/Olympus"}')],
+                                  finish_reason="tool_calls"), reply("ok"))
+        run("q", client=client, provider="openai", model="fake-model", tools={"get_time": get_time},
+            tool_specs=[], tracer=self.tracer)
+        fed_back = client.requests[1]["messages"][-1]["content"]
+        self.assertTrue(fed_back.startswith("Error: KeyError"), fed_back)
+        self.assertNotIn("unknown tool", fed_back)
 
 
 class TestParseArguments(unittest.TestCase):

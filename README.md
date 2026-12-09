@@ -1,6 +1,6 @@
 # Saarthi (सारथी)
 
-A personal AI assistant, and the agent harness under it, built by hand one day at a time.
+An agent harness for agents you can trust with real actions. Any model, any tool, any channel; actions approved exactly as they'll run, done once even after a crash, and every run checked against its traces.
 
 ## Layout
 
