@@ -1,17 +1,16 @@
 """The Saarthi command line: provider setup, the app's tools, and the REPL."""
 
-from datetime import datetime
+import argparse
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import os
 import sys
-
-from dotenv import find_dotenv, load_dotenv
-from openai import OpenAI
 
 from saarthi.core.assertions import check_trace
 from saarthi.core.loop import run
 from saarthi.core.otlp import load_trace
 from saarthi.core.tracer import Tracer
+from saarthi.core.transcript import JsonlStore, new_conversation_id
 
 
 def make_client():
@@ -19,6 +18,11 @@ def make_client():
 
     Returns (client, provider, model); provider is the OpenTelemetry gen_ai.provider.name.
     """
+    # Imported here, not at the top: the tools and the rest of this module work (and can be
+    # tested) without the provider SDK installed.
+    from dotenv import find_dotenv, load_dotenv
+    from openai import OpenAI
+
     load_dotenv(find_dotenv(usecwd=True))
     provider = os.environ["PROVIDER"].strip().lower()
 
@@ -43,13 +47,42 @@ def make_client():
     return client, names[provider], model
 
 
+def _fmt(moment):
+    """Both 24-hour and 12-hour forms, so the model never has to convert (it got 23:24 wrong once)."""
+    twelve = moment.strftime("%I:%M %p").lstrip("0")
+    return f"{moment:%a %Y-%m-%d %H:%M %Z} ({twelve})"
+
+
 def get_time(city_timezone):
-    now = datetime.now(ZoneInfo(city_timezone))
-    return now.strftime("%Y-%m-%d %H:%M %Z")
+    return _fmt(datetime.now(ZoneInfo(city_timezone)))
+
+
+def convert_time(time, from_timezone, to_timezone):
+    """time: "HH:MM" (today in from_timezone) or "YYYY-MM-DD HH:MM".
+
+    Daylight saving makes some local times special: in the spring gap a time doesn't exist (an error
+    the model can act on), and in the autumn overlap it happens twice (both conversions are given)."""
+    source, target = ZoneInfo(from_timezone), ZoneInfo(to_timezone)
+    if len(time.strip()) <= 5:
+        today = datetime.now(source).date()
+        naive = datetime.strptime(f"{today} {time.strip()}", "%Y-%m-%d %H:%M")
+    else:
+        naive = datetime.strptime(time.strip(), "%Y-%m-%d %H:%M")
+    first, second = naive.replace(tzinfo=source, fold=0), naive.replace(tzinfo=source, fold=1)
+    if first.astimezone(timezone.utc).astimezone(source).replace(tzinfo=None) != naive:
+        raise ValueError(f"{naive:%Y-%m-%d %H:%M} doesn't exist in {from_timezone}: "
+                         "the clocks jump forward past it (daylight saving)")
+    if first.utcoffset() != second.utcoffset():
+        return (f"{naive:%Y-%m-%d %H:%M} happens twice in {from_timezone} (the clocks go back): "
+                f"the first time {_fmt(first)} = {_fmt(first.astimezone(target))}; "
+                f"the second time {_fmt(second)} = {_fmt(second.astimezone(target))}")
+    return f"{_fmt(first)} = {_fmt(first.astimezone(target))}"
 
 
 # The tools this app allows.
-TOOLS = {"get_time": get_time}
+TOOLS = {"get_time": get_time, "convert_time": convert_time}
+
+_TZ = "IANA timezone name, e.g. Asia/Kolkata or Europe/London."
 
 # What the model sees: a description of each tool it may ask for.
 TOOL_SPECS = [
@@ -60,16 +93,29 @@ TOOL_SPECS = [
             "description": "Get the current local time for a timezone.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "city_timezone": {
-                        "type": "string",
-                        "description": "IANA timezone name, e.g. Asia/Kolkata or Europe/London.",
-                    }
-                },
+                "properties": {"city_timezone": {"type": "string", "description": _TZ}},
                 "required": ["city_timezone"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "convert_time",
+            "description": "Convert a time from one timezone to another. Use this instead of "
+                           "working out time differences yourself.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "time": {"type": "string",
+                             "description": 'The time to convert: "HH:MM" (today) or "YYYY-MM-DD HH:MM".'},
+                    "from_timezone": {"type": "string", "description": _TZ},
+                    "to_timezone": {"type": "string", "description": _TZ},
+                },
+                "required": ["time", "from_timezone", "to_timezone"],
+            },
+        },
+    },
 ]
 
 
@@ -86,6 +132,35 @@ def show_span(span):
               file=sys.stderr)
 
 
+DEFAULT_MAX_CONTEXT_TOKENS = 100_000
+
+
+def max_context_tokens(cli_value, environ=os.environ):
+    """The size guard's limit: the command-line option, else MAX_CONTEXT_TOKENS in the environment
+    (.env), else the default. Day 16 replaces this with a budget per model."""
+    if cli_value is not None:
+        value = cli_value
+    elif environ.get("MAX_CONTEXT_TOKENS", "").strip():
+        raw = environ["MAX_CONTEXT_TOKENS"].strip()
+        try:
+            value = int(raw)
+        except ValueError:
+            raise SystemExit(f"MAX_CONTEXT_TOKENS: the context limit must be a whole number of tokens "
+                             f"(like 24000), not {raw!r}") from None
+    else:
+        value = DEFAULT_MAX_CONTEXT_TOKENS
+    if value <= 0:
+        raise SystemExit(f"the context limit must be a positive number of tokens, not {value}")
+    return value
+
+
+HINTS = {
+    "context_full": "This conversation is too long to send. Type /new to start a fresh one.",
+    "invalid_transcript": "This conversation's saved history is damaged, so it wasn't sent. "
+                          "Type /new to start a fresh one.",
+}
+
+
 def show(outcome, tracer):
     if outcome.completed:
         print("Assistant:", outcome.text or "")
@@ -93,26 +168,43 @@ def show(outcome, tracer):
         print(f"Assistant: [{outcome.kind}: {outcome.reason}]")
         if outcome.text:
             print("  partial reply:", outcome.text)
+        hint = HINTS.get((outcome.reason or "").split(":")[0])
+        if hint:
+            print("  " + hint)
     # Check this run's guarantees from its own trace (ADR-017).
     for problem in check_trace(load_trace(tracer.path(outcome.trace_id))):
         print("[assertion failed]", problem, file=sys.stderr)
 
 
 def main():
+    parser = argparse.ArgumentParser(prog="saarthi", description="Talk to Saarthi.")
+    parser.add_argument("--conversation", metavar="ID", help="continue a saved conversation")
+    parser.add_argument("--max-context-tokens", type=int, metavar="N",
+                        help=f"the size guard: don't send more than about N tokens (default: MAX_CONTEXT_TOKENS "
+                             f"in .env, else {DEFAULT_MAX_CONTEXT_TOKENS:,}); set it below your model's context window")
+    parser.add_argument("prompt", nargs="*", help="ask one question and exit (no prompt: interactive)")
+    args = parser.parse_args()
+
     client, provider, model = make_client()
     # Content capture is opt-in (tool arguments and results); on for the local REPL.
     tracer = Tracer("traces", capture_content=True, echo=show_span)
+    store = JsonlStore("conversations")
+    conversation = args.conversation or new_conversation_id()
+    max_context = max_context_tokens(args.max_context_tokens)
 
     def ask(prompt):
         outcome = run(prompt, client=client, provider=provider, model=model, tools=TOOLS,
-                      tool_specs=TOOL_SPECS, tracer=tracer)
+                      tool_specs=TOOL_SPECS, tracer=tracer, store=store, conversation_id=conversation,
+                      max_context_tokens=max_context)
         show(outcome, tracer)
         return outcome
 
-    if len(sys.argv) > 1:
-        outcome = ask(" ".join(sys.argv[1:]))
+    if args.prompt:
+        outcome = ask(" ".join(args.prompt))
+        print(f"(conversation {conversation}: continue with --conversation {conversation})", file=sys.stderr)
         sys.exit(0 if outcome.completed else 1)
 
+    print(f"Conversation {conversation}  ·  /new starts a fresh one  ·  exit to quit", file=sys.stderr)
     while True:
         try:
             prompt = input("\nYou: ").strip()
@@ -120,8 +212,16 @@ def main():
             break
         if prompt.lower() in {"exit", "quit"}:
             break
+        if prompt == "/new":
+            conversation = new_conversation_id()
+            print(f"Conversation {conversation}", file=sys.stderr)
+            continue
         if prompt:
-            ask(prompt)
+            try:
+                ask(prompt)
+            except KeyboardInterrupt:
+                print("\n[interrupted]", file=sys.stderr)
+    print(f"(continue later with: saarthi --conversation {conversation})", file=sys.stderr)
 
 
 if __name__ == "__main__":

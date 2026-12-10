@@ -67,6 +67,14 @@ class TestRunOutcomes(AgentRunTestCase):
 
 
 class TestOutcomeType(unittest.TestCase):
+    def test_error_type_never_fails_even_without_a_reason(self):
+        from saarthi.core.loop import error_type
+        self.assertEqual(error_type("invalid_transcript: rule_1_calls_match_results: …"), "invalid_transcript")
+        self.assertEqual(error_type("context_full"), "context_full")
+        for missing in (None, "", ":"):
+            with self.subTest(reason=missing):
+                self.assertEqual(error_type(missing), "failed")
+
     def test_rejects_unknown_kinds(self):
         with self.assertRaises(ValueError):
             Outcome("finished")

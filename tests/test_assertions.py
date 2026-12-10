@@ -4,7 +4,8 @@ import unittest
 from unittest import mock
 
 from saarthi.core import loop, otlp
-from saarthi.core.assertions import exactly_one_outcome, no_tool_from_truncated_reply
+from saarthi.core.assertions import (every_chat_was_validated, exactly_one_outcome,
+                                     no_tool_from_truncated_reply)
 from saarthi.core.loop import Decision
 from tests.fake_client import FakeClient, reply
 from tests.support import OP, UTC, AgentRunTestCase
@@ -33,6 +34,19 @@ class TestAssertionsCatchBrokenGuarantees(AgentRunTestCase):
         others = [s for s in self.spans if s["attrs"].get(OP) != "invoke_agent"]
         self.assertIn("exactly one root invoke_agent span", exactly_one_outcome(others)[0])
 
+
+    def test_a_model_call_after_a_failed_validation_is_caught(self):
+        self.run_with(FakeClient(reply("Hello.")))
+        check = next(s for s in self.spans if s["name"] == "validate_transcript")
+        check["status_code"] = otlp.STATUS_ERROR                     # as if it failed, yet the call went ahead
+        self.assertEqual(every_chat_was_validated(self.spans),
+                         ["model call (turn 1) was made after the history failed validation"])
+
+    def test_a_model_call_without_any_validation_is_caught(self):
+        self.run_with(FakeClient(reply("Hello.")))
+        without = [s for s in self.spans if s["name"] != "validate_transcript"]
+        self.assertEqual(every_chat_was_validated(without),
+                         ["model call (turn 1) was made without validating the history"])
 
 class TestAssertionsOnOtherAgentsTraces(unittest.TestCase):
     """A trace from another agent: standard names only, no saarthi.* attributes, no span links."""

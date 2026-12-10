@@ -17,15 +17,17 @@ python3 -m venv .venv
 .venv/bin/pip install -e .          # once; installs the `saarthi` command
 cp .env.example .env                # then fill in your provider and key
 .venv/bin/saarthi "What time is it in Tokyo?"
-.venv/bin/saarthi                   # interactive
+.venv/bin/saarthi                   # interactive: one conversation per session; /new starts another
+.venv/bin/saarthi --conversation <id> "and London?"   # continue a saved conversation
 .venv/bin/python -m unittest         # tests, no network
 .venv/bin/python -m saarthi.core.assertions traces/   # check every recorded run
 .venv/bin/python -m saarthi.core.export traces/       # send them to an OpenTelemetry collector (localhost:4318)
 ```
 
-Every run writes its spans to `traces/<trace_id>.jsonl` (ignored by git) in OpenTelemetry's standard form: GenAI semantic-convention names, OTLP JSON Lines. Any OpenTelemetry tool can read them; no OpenTelemetry library is used.
+Every conversation is recorded in `conversations/<id>.jsonl`, one numbered entry per message, written as it happens (ignored by git: it holds everything said). Every run writes its spans to `traces/<trace_id>.jsonl` (ignored by git) in OpenTelemetry's standard form: GenAI semantic-convention names, OTLP JSON Lines. Any OpenTelemetry tool can read them; no OpenTelemetry library is used.
 
 ## Progress
 
 - **Day 1:** the minimal loop: one tool, a turn limit, any OpenAI-compatible provider.
 - **Day 2:** every run ends with exactly one `Outcome` (completed, budget_exhausted, refused, failed); stop reasons respected, so a cut-off reply is never an answer and its tool calls never run; bad tool arguments go back to the model instead of crashing; our own tracer speaking OpenTelemetry exactly (GenAI conventions, OTLP JSON Lines files, an exporter); two trace assertions checked on every run.
+- **Day 3:** conversations that remember: each message recorded as it happens in an append-only, numbered transcript (`JsonlStore`, `MemoryStore`, one conformance suite); a validator checks the history before every model call (calls match results, each result once, batches whole, role order, no gaps) and a damaged history is never sent; a size guard (`context_full`); `convert_time`; a third trace assertion: every model call was validated first.

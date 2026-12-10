@@ -20,3 +20,9 @@ traces/
 *.egg-info/
 build/
 dist/
+
+# Conversations (they hold everything you and Saarthi said)
+conversations/
+
+# Personal learning scratch space (not part of the project)
+playground/

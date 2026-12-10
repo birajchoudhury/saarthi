@@ -16,13 +16,15 @@ class TestSpans(AgentRunTestCase):
         by_name = sorted((s["name"], s["kind"]) for s in self.spans)
         self.assertEqual(by_name, [("chat fake-model", otlp.KIND_CLIENT), ("chat fake-model", otlp.KIND_CLIENT),
                                    ("execute_tool get_time", otlp.KIND_INTERNAL),
-                                   ("invoke_agent saarthi", otlp.KIND_INTERNAL)])
+                                   ("invoke_agent saarthi", otlp.KIND_INTERNAL),
+                                   ("validate_transcript", otlp.KIND_INTERNAL),
+                                   ("validate_transcript", otlp.KIND_INTERNAL)])
         agent = self.op("invoke_agent")[0]
         self.assertIsNone(agent["parent_id"])
         for s in self.spans:
             self.assertEqual(s["trace_id"], o.trace_id)
             self.assertEqual(s["resource"]["service.name"], "saarthi")
-            if s is not agent:  # chat and execute_tool are siblings under the agent span
+            if s is not agent:  # validation, chat and execute_tool spans are siblings under the agent span
                 self.assertEqual(s["parent_id"], agent["span_id"])
 
     def test_tool_span_links_to_the_chat_span_that_requested_it(self):
@@ -46,7 +48,8 @@ class TestWireFormat(AgentRunTestCase):
     def test_lines_are_otlp_json(self):
         o = self.run_with(FakeClient(reply("Hello.")))
         lines = Path(self.tracer.path(o.trace_id)).read_text().splitlines()
-        span = json.loads(lines[0])["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        spans = [json.loads(line)["resourceSpans"][0]["scopeSpans"][0]["spans"][0] for line in lines]
+        span = next(s for s in spans if s["name"].startswith("chat"))
         self.assertEqual(len(span["traceId"]), 32)
         self.assertEqual(len(span["spanId"]), 16)
         self.assertIsInstance(span["startTimeUnixNano"], str)  # 64-bit integers as strings

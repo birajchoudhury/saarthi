@@ -34,7 +34,7 @@ class TestExport(AgentRunTestCase):
         endpoint, received = self.start_collector()
         o = self.run_with(FakeClient(reply(tool_calls=[UTC], finish_reason="tool_calls"), reply("ok")))
         sent = export_file(self.tracer.path(o.trace_id), endpoint)
-        self.assertEqual(sent, 4)
+        self.assertEqual(sent, 6)  # 2 validations, 2 chats, 1 tool, 1 agent span
         self.assertTrue(all(path == "/v1/traces" and ctype == "application/json"
                             for path, ctype, _ in received))
         self.assertIn("resourceSpans", received[0][2])

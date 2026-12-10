@@ -11,7 +11,7 @@ other agents and frameworks (for the scorecard, ADR-016).
 import sys
 from pathlib import Path
 
-from saarthi.core.otlp import load_trace
+from saarthi.core.otlp import STATUS_ERROR, load_trace
 from saarthi.core.outcome import KINDS
 
 OP = "gen_ai.operation.name"
@@ -58,7 +58,24 @@ def no_tool_from_truncated_reply(spans):
     return problems
 
 
-ASSERTIONS = (exactly_one_outcome, no_tool_from_truncated_reply)
+def every_chat_was_validated(spans):
+    """The history is checked before every model call: for each chat span, the last
+    validate_transcript span before it in the same run passed. (Saarthi's own guarantee.)"""
+    validations = [s for s in spans if s["name"] == "validate_transcript"]
+    problems = []
+    for chat in sorted(_op(spans, "chat"), key=lambda s: s["start_ns"]):
+        before = [v for v in validations
+                  if v["parent_id"] == chat["parent_id"] and v["end_ns"] <= chat["start_ns"]]
+        last = max(before, key=lambda v: v["end_ns"], default=None)
+        turn = chat["attrs"].get("saarthi.turn")
+        if last is None:
+            problems.append(f"model call (turn {turn}) was made without validating the history")
+        elif last["status_code"] == STATUS_ERROR:
+            problems.append(f"model call (turn {turn}) was made after the history failed validation")
+    return problems
+
+
+ASSERTIONS = (exactly_one_outcome, no_tool_from_truncated_reply, every_chat_was_validated)
 
 
 def check_trace(spans):

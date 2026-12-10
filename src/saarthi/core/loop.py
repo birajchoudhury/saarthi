@@ -7,6 +7,9 @@ from urllib.parse import urlsplit
 
 from saarthi.core.otlp import KIND_CLIENT, KIND_INTERNAL, STATUS_ERROR
 from saarthi.core.outcome import Outcome
+from saarthi.core.transcript import (COMPLETE_REPLIES, CorruptTranscript, MemoryStore, context_messages,
+                                     make_entry, new_conversation_id)
+from saarthi.core.validator import RULE_NAMES, validate
 
 PREVIEW = 500  # characters of arguments / results kept in the trace
 
@@ -80,42 +83,102 @@ def _server(client):
             "server.port": url.port or (443 if url.scheme == "https" else 80)}
 
 
+def error_type(reason):
+    """The error.type for a failed outcome: the part of its reason before the first colon.
+    Recording a failure must never fail itself, so a missing reason gives "failed"."""
+    return (reason or "").split(":")[0].strip() or "failed"
+
+
+# ---------------------------------------------------------------- the history check
+
+def estimate_tokens(messages, tool_specs):
+    """A rough size estimate (about 4 characters per token); real counting comes with providers."""
+    return (len(json.dumps(messages, default=str)) + len(json.dumps(tool_specs, default=str))) // 4
+
+
+def check_history(tracer, conversation_id, entries, messages, tool_specs):
+    """Validate what is about to be sent, in its own span. Returns (violations, estimated_tokens)."""
+    estimated = estimate_tokens(messages, tool_specs)
+    with tracer.span("validate_transcript", kind=KIND_INTERNAL, **{
+        "gen_ai.conversation.id": conversation_id,
+        "saarthi.validation.rules": list(RULE_NAMES),
+        "saarthi.validation.messages": len(messages),
+        "saarthi.context.estimated_tokens": estimated,
+    }) as span:
+        violations = validate(messages, entries)
+        if violations:
+            span.set(**{"saarthi.validation.problems": [str(v) for v in violations]})
+            span.error("invalid_transcript", str(violations[0]))
+    return violations, estimated
+
+
 # ---------------------------------------------------------------- run
 #
 # Spans follow the OpenTelemetry GenAI semantic conventions
 # (github.com/open-telemetry/semantic-conventions-genai; status: Development):
 #   invoke_agent saarthi    INTERNAL   the whole run (an in-process agent)
+#     validate_transcript   INTERNAL   the history check before each model call (our own span)
 #     chat {model}          CLIENT     one model call
 #     execute_tool {name}   INTERNAL   one tool call, a sibling of the chat span, linked to it
-# Our own attributes, which have no standard name, use the saarthi.* prefix.
+# Every span carries gen_ai.conversation.id. Our own attributes use the saarthi.* prefix.
 
 AGENT = "saarthi"
 
 
-def run(prompt, *, client, provider, model, tools, tool_specs, tracer, max_turns=5):
-    """Run one prompt. Always returns exactly one Outcome, and records it on the agent span.
+def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
+        store=None, conversation_id=None, max_turns=5, max_context_tokens=100_000):
+    """Run one prompt in a conversation. Always returns exactly one Outcome, recorded on the agent span.
 
-    client      an OpenAI-compatible client (anything with chat.completions.create)
-    provider    gen_ai.provider.name, e.g. "openai", "anthropic", "aws.bedrock"
-    tools       name -> Python function the harness is allowed to run
-    tool_specs  what the model sees: a description of each tool it may ask for
-    tracer      where the spans go (saarthi.core.tracer.Tracer)
+    client              an OpenAI-compatible client (anything with chat.completions.create)
+    provider            gen_ai.provider.name, e.g. "openai", "anthropic", "aws.bedrock"
+    tools               name -> Python function the harness is allowed to run
+    tool_specs          what the model sees: a description of each tool it may ask for
+    tracer              where the spans go (saarthi.core.tracer.Tracer)
+    store               where the conversation is recorded (a ConversationStore); None = in memory only
+    conversation_id     which conversation to continue; None = start a new one
+    max_context_tokens  the size guard: above this estimate the history isn't sent (context_full)
     """
+    store = store if store is not None else MemoryStore()
+    conversation_id = conversation_id or new_conversation_id()
+    conv = {"gen_ai.conversation.id": conversation_id}
     turns = 0
     tokens = {"in": 0, "out": 0}
     last_reasons = None
+    run_id = None
+    entries = []
+
+    def record(kind, message, finish_reason=None):
+        """Append one entry to the ledger now, as it happens (never at the end of the run)."""
+        seq = entries[-1].seq + 1 if entries else 1
+        entry = make_entry(conversation_id, seq, kind, message, run_id=run_id,
+                           provider=provider, model=model, finish_reason=finish_reason)
+        store.append(entry, expected_seq=seq)
+        entries.append(entry)
 
     def loop():
         nonlocal turns, last_reasons
-        messages = [{"role": "user", "content": prompt}]
+        try:
+            entries.extend(store.load(conversation_id))
+        except CorruptTranscript as e:
+            return Outcome("failed", reason=f"invalid_transcript: {e}")
+        record("user_input", {"role": "user", "content": prompt})
 
         for turn in range(1, max_turns + 1):
             turns = turn
+            messages = context_messages(entries)
+            violations, estimated = check_history(tracer, conversation_id, entries, messages, tool_specs)
+            if violations:
+                return Outcome("failed", turns=turn - 1, reason=f"invalid_transcript: {violations[0]}")
+            if estimated > max_context_tokens:
+                return Outcome("budget_exhausted", turns=turn - 1, reason="context_full")
+
             with tracer.span(f"chat {model}", kind=KIND_CLIENT, **{
                 "gen_ai.operation.name": "chat",
                 "gen_ai.provider.name": provider,
                 "gen_ai.request.model": model,
+                **conv,
                 "saarthi.turn": turn,
+                "saarthi.context.estimated_tokens": estimated,
                 **_server(client),
             }) as model_span:
                 response = client.chat.completions.create(
@@ -134,6 +197,8 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer, max_turns
                     "saarthi.decision": decision.kind,
                 })
             message = response.choices[0].message
+            # The reply goes in the ledger whatever it is; context_messages() decides what is shown.
+            record("model_message", message.model_dump(exclude_none=True), decision.finish_reason)
 
             if decision.kind == "answer":
                 return Outcome("completed", text=message.content, turns=turn)
@@ -143,15 +208,36 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer, max_turns
                 return Outcome("refused", text=message.content, reason="content_filter", turns=turn)
             if decision.kind == "unknown":
                 return Outcome("failed", text=message.content, turns=turn,
-                               reason=f"unexpected finish_reason {decision.finish_reason!r}")
+                               reason=f"unexpected_finish_reason: {decision.finish_reason!r}")
 
-            # decision.kind == "tools": keep the request in the history, run each call.
-            messages.append(message.model_dump(exclude_none=True))
+            # decision.kind == "tools": run each call; each result is recorded as soon as it exists.
             for call in message.tool_calls:
                 content = run_tool(call, model_span)
-                messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
+                record("tool_result", {"role": "tool", "tool_call_id": call.id, "content": content})
 
         return Outcome("budget_exhausted", reason="max_turns", turns=turns)
+
+    def answer_unfinished_calls():
+        """Record a result for every call of this run's last reply that hasn't got one yet.
+
+        Only a reply written by *this* run, and one the model will see again (it ended normally),
+        can have calls waiting for results. Older replies, and cut-off ones that stay in the
+        ledger but out of the context, must never be answered: a result after a reply that isn't
+        sent would break the history for every later prompt."""
+        try:
+            reply = next((e for e in reversed(entries) if e.kind == "model_message"), None)
+            if (reply is None or reply.run_id != run_id or reply.finish_reason not in COMPLETE_REPLIES
+                    or not reply.message.get("tool_calls")):
+                return
+            done = {e.message.get("tool_call_id") for e in entries[entries.index(reply) + 1:]
+                    if e.kind == "tool_result"}
+            for call in reply.message["tool_calls"]:
+                if call.get("id") not in done:
+                    record("tool_result", {"role": "tool", "tool_call_id": call.get("id"),
+                                           "content": "Error: cancelled: the user interrupted the run "
+                                                      "before this tool finished"})
+        except Exception:
+            pass   # if even this fails, the validator reports the conversation on the next prompt
 
     def run_tool(call, requested_by):
         name, raw = call.function.name, call.function.arguments
@@ -160,6 +246,7 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer, max_turns
             "gen_ai.tool.name": name,
             "gen_ai.tool.call.id": call.id,
             "gen_ai.tool.type": "function",
+            **conv,
         }) as tool_span:
             tool_span.link(requested_by, **{"saarthi.link.type": "requested_by"})
             tool_span.set_content(**{"gen_ai.tool.call.arguments": _preview(raw)})
@@ -188,15 +275,22 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer, max_turns
         "gen_ai.agent.invocation.root": True,
         "gen_ai.provider.name": provider,
         "gen_ai.request.model": model,
+        **conv,
         "saarthi.max_turns": max_turns,
     }) as run_span:
+        run_id = run_span.trace_id
         try:
             outcome = loop()
+        except KeyboardInterrupt:
+            # Ctrl-C: stop, but leave the conversation valid. A tool call that never got its
+            # result would make every later prompt in this conversation fail validation.
+            answer_unfinished_calls()
+            outcome = Outcome("cancelled", reason="interrupted", turns=turns)
         except Exception as e:
             outcome = Outcome("failed", reason=f"{type(e).__name__}: {e}", turns=turns)
             run_span.error(type(e).__name__, str(e) or None)
         if outcome.kind == "failed" and run_span.status_code != STATUS_ERROR:
-            run_span.error("unexpected_finish_reason", outcome.reason)
+            run_span.error(error_type(outcome.reason), outcome.reason)
         run_span.set(**{
             "gen_ai.response.finish_reasons": last_reasons,
             "gen_ai.usage.input_tokens": tokens["in"],
@@ -204,5 +298,6 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer, max_turns
             "saarthi.outcome.kind": outcome.kind,
             "saarthi.outcome.reason": outcome.reason,
             "saarthi.turns": outcome.turns,
+            "saarthi.transcript.entries": len(entries),
         })
-    return replace(outcome, trace_id=run_span.trace_id)
+    return replace(outcome, trace_id=run_span.trace_id, conversation_id=conversation_id)
