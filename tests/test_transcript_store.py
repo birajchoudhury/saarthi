@@ -143,6 +143,22 @@ class TestJsonlStore(StoreConformance, unittest.TestCase):
             self.store.load("c-1")
 
 
+class TestOlderSavedConversations(unittest.TestCase):
+    def test_entries_saved_before_in_context_existed_still_load_and_show_as_before(self):
+        import json
+        from saarthi.core.transcript import TranscriptEntry
+        old_line = json.dumps({"conversation_id": "c-1", "seq": 1, "kind": "model_message",
+                               "message": {"role": "assistant", "content": "hi"}, "run_id": None, "epoch": 1,
+                               "provider": None, "model": None, "finish_reason": "stop", "entry_id": "e", "created_at": ""})
+        entry = TranscriptEntry.from_json(old_line)                     # no in_context field at all
+        self.assertTrue(entry.in_context)
+        self.assertEqual(context_messages([entry]), [{"role": "assistant", "content": "hi"}])
+
+    def test_a_reply_marked_not_in_context_is_left_out(self):
+        hidden = entry(2, "", kind="model_message", finish_reason="stop", in_context=False)
+        self.assertEqual(context_messages([entry(1, "q"), hidden]), [{"role": "user", "content": "q"}])
+
+
 class TestContextView(unittest.TestCase):
     def test_replies_that_did_not_end_normally_stay_in_the_ledger_but_not_in_the_view(self):
         entries = [entry(1, "plan my trip"),

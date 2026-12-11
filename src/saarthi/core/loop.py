@@ -1,13 +1,14 @@
 """The agent loop: the model picks tools, the harness runs them, until the run ends in one Outcome."""
 
 import json
+import time
 from dataclasses import dataclass, replace
 from typing import Literal
 from urllib.parse import urlsplit
 
 from saarthi.core.otlp import KIND_CLIENT, KIND_INTERNAL, STATUS_ERROR
 from saarthi.core.outcome import Outcome
-from saarthi.core.reply import reply_from_response
+from saarthi.core.reply import ReplyAssembler, reply_from_response
 from saarthi.core.transcript import (COMPLETE_REPLIES, CorruptTranscript, MemoryStore, context_messages,
                                      make_entry, new_conversation_id)
 from saarthi.core.validator import RULE_NAMES, validate
@@ -19,25 +20,31 @@ PREVIEW = 500  # characters of arguments / results kept in the trace
 
 @dataclass(frozen=True)
 class Decision:
-    kind: Literal["answer", "tools", "truncated", "blocked", "unknown"]
+    kind: Literal["answer", "tools", "truncated", "blocked", "unknown", "incomplete", "malformed", "empty"]
     finish_reason: str | None
 
 
 def interpret(reply):
     """Classify one model reply (a `Reply`) before acting on it. Pure: no I/O, no side effects.
 
-    The order of the checks is the safety rule: a cut-off or blocked reply wins
-    over whatever it contains, so tool calls from a truncated reply never run.
+    The order of the checks is the safety rule: an incomplete, cut-off or blocked reply wins
+    over whatever it contains, so tool calls from such a reply never run.
     """
     reason = reply.finish_reason
+    if reply.incomplete:
+        return Decision("incomplete", reason)      # the stream broke off: nothing in it is trustworthy
     if reason == "length":
         return Decision("truncated", reason)
     if reason == "content_filter":
         return Decision("blocked", reason)
+    if reply.tool_calls and reply.malformed():
+        return Decision("malformed", reason)       # a call with no id or name can't be run or answered
     if reply.tool_calls and reason in ("tool_calls", "stop"):
         # Some providers report "stop" even when the reply carries tool calls.
         return Decision("tools", reason)
     if reason == "stop":
+        if not (reply.text or "").strip():
+            return Decision("empty", reason)       # it finished, but said nothing: there's no answer to keep
         return Decision("answer", reason)
     return Decision("unknown", reason)  # never guess
 
@@ -121,7 +128,8 @@ AGENT = "saarthi"
 
 
 def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
-        store=None, conversation_id=None, max_turns=5, max_context_tokens=100_000):
+        store=None, conversation_id=None, max_turns=5, max_context_tokens=100_000,
+        stream=True, stream_usage=True, on_text=None):
     """Run one prompt in a conversation. Always returns exactly one Outcome, recorded on the agent span.
 
     client              an OpenAI-compatible client (anything with chat.completions.create)
@@ -132,6 +140,9 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
     store               where the conversation is recorded (a ConversationStore); None = in memory only
     conversation_id     which conversation to continue; None = start a new one
     max_context_tokens  the size guard: above this estimate the history isn't sent (context_full)
+    stream              ask for the reply as a stream, and assemble it ourselves (ReplyAssembler)
+    stream_usage        ask the provider to report token usage at the end of the stream
+    on_text             called with each new piece of text as it arrives (e.g. to print it live)
     """
     store = store if store is not None else MemoryStore()
     conversation_id = conversation_id or new_conversation_id()
@@ -142,11 +153,11 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
     run_id = None
     entries = []
 
-    def record(kind, message, finish_reason=None):
+    def record(kind, message, finish_reason=None, in_context=True):
         """Append one entry to the ledger now, as it happens (never at the end of the run)."""
         seq = entries[-1].seq + 1 if entries else 1
         entry = make_entry(conversation_id, seq, kind, message, run_id=run_id,
-                           provider=provider, model=model, finish_reason=finish_reason)
+                           provider=provider, model=model, finish_reason=finish_reason, in_context=in_context)
         store.append(entry, expected_seq=seq)
         entries.append(entry)
 
@@ -176,13 +187,12 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
                 "saarthi.context.estimated_tokens": estimated,
                 **_server(client),
             }) as model_span:
-                response = client.chat.completions.create(
-                    model=model, messages=messages, tools=tool_specs)
-                reply = reply_from_response(response)      # from here on, only our own type
+                reply, stream_stats = call_model(messages)   # from here on, only our own type
                 decision = interpret(reply)
                 tokens["in"] += reply.input_tokens or 0
                 tokens["out"] += reply.output_tokens or 0
-                last_reasons = [decision.finish_reason or "unknown"]
+                # Only what the provider actually sent: no finish reason at all is recorded as none.
+                last_reasons = [decision.finish_reason] if decision.finish_reason else None
                 model_span.set(**{
                     "gen_ai.response.id": reply.response_id,
                     "gen_ai.response.model": reply.model,
@@ -190,10 +200,26 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
                     "gen_ai.usage.input_tokens": reply.input_tokens,
                     "gen_ai.usage.output_tokens": reply.output_tokens,
                     "saarthi.decision": decision.kind,
+                    "saarthi.stream": stream,
+                    **stream_stats,
                 })
+                if reply.incomplete:
+                    model_span.error("stream_incomplete", reply.incomplete)
+                elif decision.kind == "malformed":
+                    model_span.error("malformed_reply", reply.malformed())
             # The reply goes in the ledger whatever it is; context_messages() decides what is shown.
-            record("model_message", reply.message(), decision.finish_reason)
+            # An incomplete or malformed reply is kept without a finish reason: in the ledger, out of the context.
+            # Only a reply used as an answer or for its tool calls goes back into the context; every
+            # other reply stays in the ledger, with the finish reason the provider actually sent.
+            record("model_message", reply.message(), decision.finish_reason,
+                   in_context=decision.kind in ("answer", "tools"))
 
+            if decision.kind == "incomplete":
+                return Outcome("failed", text=reply.text, turns=turn, reason=f"stream_incomplete: {reply.incomplete}")
+            if decision.kind == "malformed":
+                return Outcome("failed", text=reply.text, turns=turn, reason=f"malformed_reply: {reply.malformed()}")
+            if decision.kind == "empty":
+                return Outcome("failed", turns=turn, reason="empty_reply: the model finished without saying anything")
             if decision.kind == "answer":
                 return Outcome("completed", text=reply.text, turns=turn)
             if decision.kind == "truncated":
@@ -211,6 +237,51 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
 
         return Outcome("budget_exhausted", reason="max_turns", turns=turns)
 
+    def call_model(messages):
+        """One model call, streamed or not. Returns (Reply, stream statistics for the chat span)."""
+        request = {"model": model, "messages": messages, "tools": tool_specs}
+        if not stream:
+            return reply_from_response(client.chat.completions.create(**request)), {}
+        request["stream"] = True
+        if stream_usage:
+            request["stream_options"] = {"include_usage": True}
+        assembler = ReplyAssembler()
+        started = time.monotonic()
+        first_token_ms = None
+        chunks = client.chat.completions.create(**request)   # not "stream": that's run()'s option
+        broke_off = None
+        try:
+            it = iter(chunks)
+            while True:
+                try:
+                    chunk = next(it)                    # only fetching the next chunk can "break off";
+                except StopIteration:                   # an error in feed() or on_text() is our own,
+                    break                               # and surfaces as itself
+                except Exception as e:                  # (Ctrl-C isn't an Exception: the run ends cancelled)
+                    broke_off = f"{type(e).__name__}: {e}"
+                    break
+                piece = assembler.feed(chunk)
+                if first_token_ms is None and assembler.has_content:
+                    first_token_ms = round((time.monotonic() - started) * 1000, 1)
+                if piece and on_text:
+                    on_text(piece)                      # show it now; don't wait for the whole reply
+        finally:
+            close = getattr(chunks, "close", None)      # release the connection, however we leave
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        reply = assembler.reply()
+        stats = {"saarthi.stream.chunks": assembler.chunks,
+                 "saarthi.stream.time_to_first_token_ms": first_token_ms}
+        if reply.finish_reason is None:                 # no finish reason: the reply never finished
+            reply = replace(reply, incomplete=broke_off or "the stream ended without a finish reason")
+        elif broke_off:                                 # it finished; only what came after (usage) was lost
+            stats["saarthi.stream.error_after_finish"] = broke_off
+        stats["saarthi.stream.complete"] = not reply.incomplete
+        return reply, stats
+
     def answer_unfinished_calls():
         """Record a result for every call of this run's last reply that hasn't got one yet.
 
@@ -220,7 +291,7 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
         sent would break the history for every later prompt."""
         try:
             last = next((e for e in reversed(entries) if e.kind == "model_message"), None)
-            if (last is None or last.run_id != run_id or last.finish_reason not in COMPLETE_REPLIES
+            if (last is None or last.run_id != run_id or not last.in_context or last.finish_reason not in COMPLETE_REPLIES
                     or not last.message.get("tool_calls")):
                 return
             done = {e.message.get("tool_call_id") for e in entries[entries.index(last) + 1:]

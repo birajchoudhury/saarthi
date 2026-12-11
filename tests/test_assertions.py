@@ -66,6 +66,16 @@ class TestAssertionsOnOtherAgentsTraces(unittest.TestCase):
     def test_a_normal_tool_call_passes(self):
         self.assertEqual(no_tool_from_truncated_reply(self.foreign_trace("tool_calls")), [])
 
+    def test_a_tool_after_a_failed_call_with_no_finish_reason_is_caught(self):
+        from saarthi.core.assertions import no_tool_from_incomplete_stream
+        spans = self.foreign_trace("tool_calls")
+        chat = next(s for s in spans if s["attrs"].get("gen_ai.operation.name") == "chat")
+        self.assertEqual(no_tool_from_incomplete_stream(spans), [])          # finished normally: fine
+        chat["attrs"].pop("gen_ai.response.finish_reasons")
+        chat["status_code"] = otlp.STATUS_ERROR                             # how a broken stream looks elsewhere
+        self.assertEqual(no_tool_from_incomplete_stream(spans),
+                         ["tool 'send_email' ran from a reply whose stream never finished"])
+
     def test_a_cut_off_tool_call_is_caught(self):
         problems = no_tool_from_truncated_reply(self.foreign_trace("length"))
         self.assertEqual(problems, ["tool 'send_email' ran from a reply cut off by the token limit"])

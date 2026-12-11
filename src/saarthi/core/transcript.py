@@ -48,7 +48,8 @@ class TranscriptEntry:
     epoch: int = 1                # which view it belongs to (compaction comes later)
     provider: str | None = None
     model: str | None = None
-    finish_reason: str | None = None   # model messages only
+    finish_reason: str | None = None   # model messages only: exactly what the provider sent
+    in_context: bool = True            # shown to the model again? False for replies that weren't used
     entry_id: str = ""
     created_at: str = ""
 
@@ -66,9 +67,11 @@ def make_entry(conversation_id, seq, kind, message, **meta):
 
 
 def context_messages(entries):
-    """The view sent to the model: every message, except model replies that didn't end normally."""
+    """The view sent to the model: every message, except model replies that weren't used, whether
+    marked so explicitly (in_context=False) or, in entries saved before that field existed,
+    because they didn't end normally."""
     return [e.message for e in entries
-            if not (e.kind == "model_message" and e.finish_reason not in COMPLETE_REPLIES)]
+            if not (e.kind == "model_message" and (not e.in_context or e.finish_reason not in COMPLETE_REPLIES))]
 
 
 # ---------------------------------------------------------------- stores

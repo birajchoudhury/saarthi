@@ -75,7 +75,29 @@ def every_chat_was_validated(spans):
     return problems
 
 
-ASSERTIONS = (exactly_one_outcome, no_tool_from_truncated_reply, every_chat_was_validated)
+def _incomplete(chat):
+    """A model call whose reply never finished: our own flag, or, in other agents' traces, a chat
+    span that failed without any finish reason (OpenTelemetry's way of saying the same)."""
+    attrs = chat["attrs"]
+    if "saarthi.stream.complete" in attrs:
+        return attrs["saarthi.stream.complete"] is False
+    return chat["status_code"] == STATUS_ERROR and not attrs.get("gen_ai.response.finish_reasons")
+
+
+def no_tool_from_incomplete_stream(spans):
+    """Never act on a reply that didn't finish: no execute_tool span was requested by a chat span
+    whose stream broke off or ended without a finish reason."""
+    chats = _op(spans, "chat")
+    problems = []
+    for tool in _op(spans, "execute_tool"):
+        chat = _requesting_chat(tool, chats)
+        if chat is not None and _incomplete(chat):
+            problems.append(f"tool {tool['attrs'].get('gen_ai.tool.name')!r} ran from a reply whose stream never finished")
+    return problems
+
+
+ASSERTIONS = (exactly_one_outcome, no_tool_from_truncated_reply, every_chat_was_validated,
+              no_tool_from_incomplete_stream)
 
 
 def check_trace(spans):

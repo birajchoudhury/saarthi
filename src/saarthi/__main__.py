@@ -119,8 +119,32 @@ TOOL_SPECS = [
 ]
 
 
-def show_span(span):
+class LivePrinter:
+    """Prints a reply's text as it streams in: "Assistant: " once, then each piece as it arrives.
+    Remembers whether the current line is unfinished, so other output starts on a new line."""
+
+    def __init__(self, out=sys.stdout):
+        self.out = out
+        self.printed = False      # did this run print any streamed text?
+        self.mid_line = False
+
+    def __call__(self, text):
+        if not self.printed:
+            print("Assistant: ", end="", file=self.out)
+            self.printed = True
+        print(text, end="", flush=True, file=self.out)
+        self.mid_line = not text.endswith("\n")
+
+    def end_line(self):
+        if self.mid_line:
+            print(file=self.out, flush=True)
+            self.mid_line = False
+
+
+def show_span(span, printer=None):
     """Echo the interesting spans as they finish (to stderr, so stdout stays the answer)."""
+    if printer:
+        printer.end_line()        # don't glue a [chat] line onto streamed text
     a = span.attrs
     op = a.get("gen_ai.operation.name")
     if op == "chat":
@@ -155,18 +179,27 @@ def max_context_tokens(cli_value, environ=os.environ):
 
 
 HINTS = {
+    "empty_reply": "The model finished without saying anything. Your message is saved: just ask again.",
+    "malformed_reply": "The model sent a tool call that couldn't be used, so nothing in it was acted on. "
+                       "Your message is saved: just ask again.",
+    "stream_incomplete": "The reply broke off before it finished, so nothing in it was acted on. "
+                         "Your message is saved: just ask again.",
     "context_full": "This conversation is too long to send. Type /new to start a fresh one.",
     "invalid_transcript": "This conversation's saved history is damaged, so it wasn't sent. "
                           "Type /new to start a fresh one.",
 }
 
 
-def show(outcome, tracer):
+def show(outcome, tracer, printer=None):
+    streamed = bool(printer and printer.printed)      # the text is already on screen
+    if printer:
+        printer.end_line()
     if outcome.completed:
-        print("Assistant:", outcome.text or "")
+        if not streamed:
+            print("Assistant:", outcome.text or "")
     else:
         print(f"Assistant: [{outcome.kind}: {outcome.reason}]")
-        if outcome.text:
+        if outcome.text and not streamed:
             print("  partial reply:", outcome.text)
         hint = HINTS.get((outcome.reason or "").split(":")[0])
         if hint:
@@ -187,16 +220,20 @@ def main():
 
     client, provider, model = make_client()
     # Content capture is opt-in (tool arguments and results); on for the local REPL.
-    tracer = Tracer("traces", capture_content=True, echo=show_span)
+    printer = LivePrinter()
+    tracer = Tracer("traces", capture_content=True, echo=lambda span: show_span(span, printer))
+    # Some OpenAI-compatible servers reject stream_options; STREAM_USAGE=false turns it off.
+    stream_usage = os.environ.get("STREAM_USAGE", "true").strip().lower() not in ("false", "0", "no")
     store = JsonlStore("conversations")
     conversation = args.conversation or new_conversation_id()
     max_context = max_context_tokens(args.max_context_tokens)
 
     def ask(prompt):
+        printer.printed = printer.mid_line = False
         outcome = run(prompt, client=client, provider=provider, model=model, tools=TOOLS,
                       tool_specs=TOOL_SPECS, tracer=tracer, store=store, conversation_id=conversation,
-                      max_context_tokens=max_context)
-        show(outcome, tracer)
+                      max_context_tokens=max_context, stream_usage=stream_usage, on_text=printer)
+        show(outcome, tracer, printer)
         return outcome
 
     if args.prompt:

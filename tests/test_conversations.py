@@ -7,7 +7,7 @@ from unittest import mock
 from saarthi.core import loop, otlp
 from saarthi.core.assertions import every_chat_was_validated
 from saarthi.core.transcript import make_entry
-from tests.fake_client import FakeClient, reply, tool_call
+from tests.fake_client import BrokenStream, FakeClient, RawStream, call_piece, chunk, reply, tool_call
 from tests.support import AgentRunTestCase
 
 
@@ -158,7 +158,9 @@ class TestEveryRunLeavesAValidConversation(AgentRunTestCase):
     valid for the next prompt, and every run's trace passes every assertion."""
 
     ENDINGS = ["answer", "tools_then_answer", "cut_off_text", "cut_off_tool_call", "blocked",
-               "unknown_stop", "provider_error", "turn_limit", "interrupt_model", "interrupt_tool"]
+               "unknown_stop", "provider_error", "turn_limit", "interrupt_model", "interrupt_tool",
+               "stream_breaks_mid_tool_call", "stream_ends_without_finish", "tool_call_without_id",
+               "parallel_calls_sharing_index_0"]
 
     def script(self, ending, rng, n):
         calls = [tool_call("get_time", '{"city_timezone": "UTC"}', id=f"call_{k}")   # IDs reused per reply
@@ -175,6 +177,14 @@ class TestEveryRunLeavesAValidConversation(AgentRunTestCase):
             "turn_limit": [tools],
             "interrupt_model": [KeyboardInterrupt()],
             "interrupt_tool": [tools],
+            "stream_breaks_mid_tool_call": [BrokenStream(tools, keep=rng.randint(1, 4))],
+            "stream_ends_without_finish": [BrokenStream(tools, keep=99, error=None)],
+            "tool_call_without_id": [RawStream([chunk(tool_calls=[call_piece(0, name="get_time", arguments="{}")]),
+                                                chunk(finish_reason="tool_calls")])],
+            "parallel_calls_sharing_index_0": [RawStream(
+                [chunk(tool_calls=[call_piece(0, id=f"call_{k}", name="get_time",
+                                              arguments='{"city_timezone": "UTC"}')]) for k in range(2)]
+                + [chunk(finish_reason="tool_calls")]), reply(f"answer {n}")],
         }[ending]
 
     def test_random_sequences_of_run_endings(self):
