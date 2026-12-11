@@ -13,9 +13,8 @@ from tests.support import OP, UTC, AgentRunTestCase
 
 class TestAssertionsCatchBrokenGuarantees(AgentRunTestCase):
     def test_trusting_tool_calls_alone_runs_a_cut_off_call_and_is_caught(self):
-        def naive_interpret(response):  # the naive rule: "tool calls present" is all that counts
-            msg = response.choices[0].message
-            return Decision("tools" if msg.tool_calls else "answer", response.choices[0].finish_reason)
+        def naive_interpret(reply):  # the naive rule: "tool calls present" is all that counts
+            return Decision("tools" if reply.tool_calls else "answer", reply.finish_reason)
 
         client = FakeClient(reply(tool_calls=[UTC], finish_reason="length"), reply("done"))
         with mock.patch.object(loop, "interpret", naive_interpret):

@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from saarthi.core.otlp import KIND_CLIENT, KIND_INTERNAL, STATUS_ERROR
 from saarthi.core.outcome import Outcome
+from saarthi.core.reply import reply_from_response
 from saarthi.core.transcript import (COMPLETE_REPLIES, CorruptTranscript, MemoryStore, context_messages,
                                      make_entry, new_conversation_id)
 from saarthi.core.validator import RULE_NAMES, validate
@@ -22,19 +23,18 @@ class Decision:
     finish_reason: str | None
 
 
-def interpret(response):
-    """Classify one model reply before acting on it. Pure: no I/O, no side effects.
+def interpret(reply):
+    """Classify one model reply (a `Reply`) before acting on it. Pure: no I/O, no side effects.
 
     The order of the checks is the safety rule: a cut-off or blocked reply wins
     over whatever it contains, so tool calls from a truncated reply never run.
     """
-    choice = response.choices[0]
-    reason = choice.finish_reason
+    reason = reply.finish_reason
     if reason == "length":
         return Decision("truncated", reason)
     if reason == "content_filter":
         return Decision("blocked", reason)
-    if choice.message.tool_calls and reason in ("tool_calls", "stop"):
+    if reply.tool_calls and reason in ("tool_calls", "stop"):
         # Some providers report "stop" even when the reply carries tool calls.
         return Decision("tools", reason)
     if reason == "stop":
@@ -67,11 +67,6 @@ def execute(tools, name, arguments):
 def _preview(text):
     text = str(text)
     return text if len(text) <= PREVIEW else text[:PREVIEW] + f"… ({len(text)} chars)"
-
-
-def _usage(response):
-    usage = getattr(response, "usage", None)
-    return (getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None))
 
 
 def _server(client):
@@ -183,35 +178,34 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
             }) as model_span:
                 response = client.chat.completions.create(
                     model=model, messages=messages, tools=tool_specs)
-                decision = interpret(response)
-                input_tokens, output_tokens = _usage(response)
-                tokens["in"] += input_tokens or 0
-                tokens["out"] += output_tokens or 0
+                reply = reply_from_response(response)      # from here on, only our own type
+                decision = interpret(reply)
+                tokens["in"] += reply.input_tokens or 0
+                tokens["out"] += reply.output_tokens or 0
                 last_reasons = [decision.finish_reason or "unknown"]
                 model_span.set(**{
-                    "gen_ai.response.id": getattr(response, "id", None),
-                    "gen_ai.response.model": getattr(response, "model", None),
+                    "gen_ai.response.id": reply.response_id,
+                    "gen_ai.response.model": reply.model,
                     "gen_ai.response.finish_reasons": last_reasons,
-                    "gen_ai.usage.input_tokens": input_tokens,
-                    "gen_ai.usage.output_tokens": output_tokens,
+                    "gen_ai.usage.input_tokens": reply.input_tokens,
+                    "gen_ai.usage.output_tokens": reply.output_tokens,
                     "saarthi.decision": decision.kind,
                 })
-            message = response.choices[0].message
             # The reply goes in the ledger whatever it is; context_messages() decides what is shown.
-            record("model_message", message.model_dump(exclude_none=True), decision.finish_reason)
+            record("model_message", reply.message(), decision.finish_reason)
 
             if decision.kind == "answer":
-                return Outcome("completed", text=message.content, turns=turn)
+                return Outcome("completed", text=reply.text, turns=turn)
             if decision.kind == "truncated":
-                return Outcome("budget_exhausted", text=message.content, reason="truncated", turns=turn)
+                return Outcome("budget_exhausted", text=reply.text, reason="truncated", turns=turn)
             if decision.kind == "blocked":
-                return Outcome("refused", text=message.content, reason="content_filter", turns=turn)
+                return Outcome("refused", text=reply.text, reason="content_filter", turns=turn)
             if decision.kind == "unknown":
-                return Outcome("failed", text=message.content, turns=turn,
+                return Outcome("failed", text=reply.text, turns=turn,
                                reason=f"unexpected_finish_reason: {decision.finish_reason!r}")
 
             # decision.kind == "tools": run each call; each result is recorded as soon as it exists.
-            for call in message.tool_calls:
+            for call in reply.tool_calls:
                 content = run_tool(call, model_span)
                 record("tool_result", {"role": "tool", "tool_call_id": call.id, "content": content})
 
@@ -225,13 +219,13 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
         ledger but out of the context, must never be answered: a result after a reply that isn't
         sent would break the history for every later prompt."""
         try:
-            reply = next((e for e in reversed(entries) if e.kind == "model_message"), None)
-            if (reply is None or reply.run_id != run_id or reply.finish_reason not in COMPLETE_REPLIES
-                    or not reply.message.get("tool_calls")):
+            last = next((e for e in reversed(entries) if e.kind == "model_message"), None)
+            if (last is None or last.run_id != run_id or last.finish_reason not in COMPLETE_REPLIES
+                    or not last.message.get("tool_calls")):
                 return
-            done = {e.message.get("tool_call_id") for e in entries[entries.index(reply) + 1:]
+            done = {e.message.get("tool_call_id") for e in entries[entries.index(last) + 1:]
                     if e.kind == "tool_result"}
-            for call in reply.message["tool_calls"]:
+            for call in last.message["tool_calls"]:
                 if call.get("id") not in done:
                     record("tool_result", {"role": "tool", "tool_call_id": call.get("id"),
                                            "content": "Error: cancelled: the user interrupted the run "
@@ -240,7 +234,7 @@ def run(prompt, *, client, provider, model, tools, tool_specs, tracer,
             pass   # if even this fails, the validator reports the conversation on the next prompt
 
     def run_tool(call, requested_by):
-        name, raw = call.function.name, call.function.arguments
+        name, raw = call.name, call.arguments
         with tracer.span(f"execute_tool {name}", kind=KIND_INTERNAL, **{
             "gen_ai.operation.name": "execute_tool",
             "gen_ai.tool.name": name,
